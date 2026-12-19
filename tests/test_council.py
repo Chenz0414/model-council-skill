@@ -133,6 +133,65 @@ class CouncilTests(unittest.TestCase):
         return dict(type="system", subtype="api_error", sessionId=self.sid,
                     error=dict(message="Connection error.", connection=dict(code="ENOTFOUND")))
 
+    def full_dns_error(self):
+        # Claude Code 2.1.353 的完整诊断字段，合成会话。
+        connection = dict(code="ENOTFOUND", message="getaddrinfo ENOTFOUND api.anthropic.com",
+                          isSSLError=False)
+        error = dict(message="Connection error.", connection=connection, isNetworkDown=True,
+                     formatted="Can't reach the API server — check your internet or DNS (ENOTFOUND)",
+                     rateLimits=None, noResponse=None)
+        return dict(self.dns_error(), level="error", retryAttempt=1, maxRetries=10, error=error)
+
+    def test_full_dns_retries_recover_original_session_only_once(self):
+        self.timeout_claude()
+        events = self.claude_request_events()
+        for attempt in range(1, 4):
+            events.extend([dict(type="api-request", sessionId=self.sid),
+                           dict(self.full_dns_error(), retryAttempt=attempt)])
+        self.history(self.user_event, *events)
+        self.cli("recover-timeout")
+        self.cli("recover-timeout", rc=2)
+        self.assertEqual(len(self.calls), 2)
+        cmd = self.calls[-1][0]
+        self.assertEqual(cmd[cmd.index("--resume") + 1], self.sid)
+        self.assertTrue(self.record(1, "claude")["resumed"])
+
+    def test_dns_optional_diagnostics_and_empty_limits(self):
+        self.timeout_claude()
+        dns = self.full_dns_error()
+        error = dict(dns["error"], rateLimits={}, noResponse="", formatted="DNS lookup failed (ENOTFOUND)",
+                     connection=dict(code="ENOTFOUND", message="getaddrinfo ENOTFOUND api.example.invalid"))
+        self.history(self.user_event, dict(dns, error=error))
+        self.cli("recover-timeout")
+        self.assertEqual(len(self.calls), 2)
+
+    def test_full_dns_does_not_mask_other_failures(self):
+        self.timeout_claude()
+        dns = self.full_dns_error()
+        error = dns["error"]
+        connection = error["connection"]
+        for change in (
+            dict(rateLimits={"remaining": 0}), dict(noResponse={"reason": "timeout"}),
+            dict(statusCode=503), dict(cause={"code": "ECONNRESET"}),
+            dict(message="Wrong account"),
+            dict(message="Connection error. Billing required"),
+            dict(formatted=error["formatted"] + " QUOTA exceeded"),
+            dict(formatted="Authentication required (ENOTFOUND)"),
+            dict(formatted=error["formatted"] + " HTTP 403"),
+            dict(connection=dict(connection, message=connection["message"] + " authentication failed")),
+            dict(connection=dict(connection, isSSLError=True)),
+            dict(connection=dict(connection, status=401)),
+            dict(connection=dict(connection, code="ETIMEDOUT")),
+            dict(connection=dict(connection, message="getaddrinfo EAI_AGAIN api.anthropic.com")),
+            dict(connection=None),
+        ):
+            with self.subTest(change=change):
+                mixed = dict(dns, error=dict(error, **change))
+                self.history(self.user_event, dns, mixed, dict(type="api-request"), dns)
+                self.cli("recover-timeout", rc=2)
+                self.assertEqual(len(self.calls), 1)
+                self.assertEqual(self.record(1, "claude")["attempts"], 1)
+
     def test_metadata_without_dns_neither_replaces_nor_proves_the_request(self):
         self.timeout_claude()
         events = self.claude_request_events()

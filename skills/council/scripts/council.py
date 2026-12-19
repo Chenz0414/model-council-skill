@@ -444,14 +444,45 @@ def claude_user_text(event):
     return content
 
 
+def is_claude_dns_error(event):
+    """只接受连接码为 ENOTFOUND 且没有其他故障的 API 错误。"""
+    error = event.get("error")
+    if not isinstance(error, dict):
+        return False
+    connection = error.get("connection")
+    if not isinstance(connection, dict) or connection.get("code") != "ENOTFOUND":
+        return False
+
+    diagnostics = ("status", "statusCode", "httpStatus", "httpStatusCode", "response", "code",
+                   "message", "cause", "errors", "details", "content", "formatted", "rateLimits",
+                   "noResponse", "isSSLError", "billing", "quota", "authentication")
+    if any(event.get(k) for k in diagnostics):
+        return False
+    if (error.keys() - {"message", "formatted", "connection", "isNetworkDown", "rateLimits", "noResponse"}
+            or connection.keys() - {"code", "message", "isSSLError"}
+            or error.get("rateLimits") or error.get("noResponse")
+            or not isinstance(error.get("isNetworkDown", False), bool)
+            or connection.get("isSSLError", False) is not False):
+        return False
+
+    # 诊断文字可省略。只认连接和解析提示，避免同一段文字夹带其他错误。
+    dns_text = (r"(?:getaddrinfo\s+)?ENOTFOUND(?:\s+[\w-]+(?:\.[\w-]+)+\.?)?|"
+                r"(?:Connection error|DNS (?:lookup|resolution) failed|"
+                r"Can't reach the API server(?:\s*[—-]\s*check your internet or DNS)?)"
+                r"\.?(?:\s*\(ENOTFOUND\))?")
+    for text in (error.get("message"), error.get("formatted"), connection.get("message")):
+        if text is None or text == "":
+            continue
+        if not isinstance(text, str) or not re.fullmatch(dns_text, text.strip(), re.I):
+            return False
+    return True
+
+
 def is_claude_request_trace(event):
     """原文之后只允许请求元数据和已核实的纯 DNS 诊断。"""
     kind = event.get("type")
     if kind == "system" and event.get("subtype") == "api_error":
-        # 严格核对整个错误对象，避免 ENOTFOUND 掩盖同条记录中的其他错误。
-        diagnostics = ("status", "statusCode", "code", "message", "cause", "errors", "details", "content")
-        return (event.get("error") == {"message": "Connection error.", "connection": {"code": "ENOTFOUND"}}
-                and not any(event.get(k) for k in diagnostics))
+        return is_claude_dns_error(event)
     meta_user = kind == "user" and event.get("isMeta") is True
     return not event.get("error") and (meta_user or kind in CLAUDE_REQUEST_METADATA)
 
