@@ -425,6 +425,37 @@ def timeout_fingerprint(state, number, sid, account, prompt, packet):
     return hashlib.sha256(json.dumps(fields, sort_keys=True).encode()).hexdigest()
 
 
+CLAUDE_REQUEST_METADATA = (
+    "file-history-snapshot", "attachment", "data-flow-records", "atis-latch",
+    "api-request-shape", "api-request-blob", "api-request", "last-prompt",
+    "custom-title", "agent-name", "session-owner", "api-request-route",
+)
+
+
+def claude_user_text(event):
+    message = event.get("message")
+    if not isinstance(message, dict) or message.get("role", "user") != "user":
+        return None
+    content = message.get("content")
+    if isinstance(content, list) and len(content) == 1:
+        block = content[0]
+        if isinstance(block, dict) and block.get("type") == "text":
+            return block.get("text")
+    return content
+
+
+def is_claude_request_trace(event):
+    """原文之后只允许请求元数据和已核实的纯 DNS 诊断。"""
+    kind = event.get("type")
+    if kind == "system" and event.get("subtype") == "api_error":
+        # 严格核对整个错误对象，避免 ENOTFOUND 掩盖同条记录中的其他错误。
+        diagnostics = ("status", "statusCode", "code", "message", "cause", "errors", "details", "content")
+        return (event.get("error") == {"message": "Connection error.", "connection": {"code": "ENOTFOUND"}}
+                and not any(event.get(k) for k in diagnostics))
+    meta_user = kind == "user" and event.get("isMeta") is True
+    return not event.get("error") and (meta_user or kind in CLAUDE_REQUEST_METADATA)
+
+
 def check_claude_request(workdir, sid, prompt):
     """只打开唯一匹配的项目主会话，不扫描其他会话内容或传出记录。"""
     projects = os.path.join(claude_config_dir(workdir), "projects")
@@ -438,8 +469,8 @@ def check_claude_request(workdir, sid, prompt):
     if len(matches) != 1 or os.path.islink(matches[0]) or not os.path.isfile(matches[0]):
         raise UsageError("无法唯一确认 Claude 原会话，未发送")
 
-    latest = None
-    pending_activity = False
+    matched = False
+    expected = (prompt, prompt.rstrip("\r\n"))
     with open(matches[0], encoding="utf-8") as f:
         for line in f:
             if not line.strip():
@@ -447,28 +478,22 @@ def check_claude_request(workdir, sid, prompt):
             event = json.loads(line)
             if not isinstance(event, dict) or event.get("sessionId", sid) != sid:
                 raise UsageError("Claude 会话记录不匹配，未发送")
-            kind = event.get("type")
-            if kind == "user":
-                latest = event
-                pending_activity = False
-            elif kind not in ("file-history-snapshot", "custom-title", "last-prompt"):
-                pending_activity = True
-            if event.get("error") or event.get("isApiErrorMessage") or event.get("is_error"):
-                pending_activity = True
-    if latest is None or pending_activity:
-        raise UsageError("缺少待答的用户请求，或请求后已有助手记录或其他活动，未发送")
-    message = latest.get("message")
-    if (latest.get("sessionId") != sid or latest.get("isSidechain") or latest.get("isMeta")
-            or os.path.realpath(latest.get("cwd", workdir)) != os.path.realpath(workdir)
-            or not isinstance(message, dict) or message.get("role", "user") != "user"):
-        raise UsageError("无法确认 Claude 原请求，未发送")
-    content = message.get("content")
-    if isinstance(content, list) and len(content) == 1:
-        block = content[0]
-        if isinstance(block, dict) and block.get("type") == "text":
-            content = block.get("text")
-    if content not in (prompt, prompt.rstrip("\r\n")):
-        raise UsageError("Claude 最新用户消息与本轮材料不符，未发送")
+            if not matched:
+                if (event.get("type") != "user" or event.get("isMeta") is True
+                        or claude_user_text(event) not in expected):
+                    continue  # 原请求之前可以有已结束的历史轮次。
+                if (event.get("sessionId") != sid or event.get("isSidechain")
+                        or event.get("isMeta") or event.get("error")
+                        or os.path.realpath(event.get("cwd", workdir)) != os.path.realpath(workdir)):
+                    raise UsageError("无法确认 Claude 原请求，未发送")
+                matched = True
+            elif not is_claude_request_trace(event):
+                # 一旦出现追问（即使同文）、助手记录或未知活动，后续元数据不能清除它。
+                raise UsageError("Claude 请求后还有未核实的活动，未发送")
+            if event.get("isApiErrorMessage") or event.get("is_error"):
+                raise UsageError("Claude 请求存在其他错误，未发送")
+    if not matched:
+        raise UsageError("未找到与本轮材料一致的 Claude 用户请求，未发送")
 
 
 # ---------------------------------------------------------------- 轮次执行

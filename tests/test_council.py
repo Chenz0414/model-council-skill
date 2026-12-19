@@ -120,6 +120,70 @@ class CouncilTests(unittest.TestCase):
     def history(self, *events):
         self.transcript.write_text("".join(json.dumps(e) + "\n" for e in events))
 
+    def claude_request_events(self):
+        # Claude Code 2.1.353 纯文本请求的事件顺序，内容全部合成。
+        kinds = ("attachment", "data-flow-records", "atis-latch", "api-request-shape",
+                 "api-request-blob", "api-request", "last-prompt", "custom-title",
+                 "agent-name", "session-owner", "api-request-route", "api-request-route")
+        events = [dict(type=kind, sessionId=self.sid) for kind in kinds]
+        events.append(dict(self.user_event, isMeta=True, message=dict(role="user", content="测试元信息")))
+        return events
+
+    def dns_error(self):
+        return dict(type="system", subtype="api_error", sessionId=self.sid,
+                    error=dict(message="Connection error.", connection=dict(code="ENOTFOUND")))
+
+    def test_metadata_without_dns_neither_replaces_nor_proves_the_request(self):
+        self.timeout_claude()
+        events = self.claude_request_events()
+        self.history(dict(self.user_event, isMeta=True), *events)
+        self.cli("recover-timeout", rc=2)
+        self.assertEqual(len(self.calls), 1)
+        self.history(self.user_event, *events)
+        self.cli("recover-timeout")
+        self.assertEqual(len(self.calls), 2)
+
+    def test_recover_claude_cli_metadata_and_repeated_dns_failure_once(self):
+        self.timeout_claude(packet=True)
+        events = self.claude_request_events()
+        self.history(self.user_event, *events, self.dns_error(), *events, self.dns_error())
+        self.assertEqual(len(self.calls), 1)
+        self.cli("recover-timeout")
+        self.cli("recover-timeout", rc=2)
+        self.assertEqual(len(self.calls), 2)
+        cmd, _, message = self.calls[-1]
+        self.assertEqual(cmd[cmd.index("--resume") + 1], self.sid)
+        self.assertIn("继续", message)
+        self.assertLess(len(message), 100)
+        self.assertNotIn(self.packet["message"], message)
+        self.assertNotIn("测试元信息", message)
+        self.assertTrue(self.record(1, "claude")["resumed"])
+
+    def test_dns_and_metadata_never_clear_other_activity_or_mixed_errors(self):
+        self.timeout_claude()
+        dns = self.dns_error()
+        events = self.claude_request_events()
+        for extra in (
+            dict(self.user_event, message=dict(role="user", content="追加问题")),
+            self.user_event,
+            dict(self.user_event, isMeta="true", message=dict(content="追加问题")),
+            dict(type="assistant", message=dict(content=[])),
+            dict(type="assistant", isMeta=True, message=dict(content="已答复")),
+            dict(type="unknown-activity"), dict(type="system", subtype="unknown", error=dns["error"]),
+            dict(type="api-request", error="Payment required"),
+            dict(events[-1], isApiErrorMessage=True), dict(dns, is_error=True),
+            dict(dns, error=dict(message="Authentication required")),
+            dict(dns, error=dict(dns["error"], message="Connection error. Quota exceeded")),
+            dict(dns, error=dict(dns["error"], status=402)),
+            dict(dns, error=dict(dns["error"], connection=dict(code="ECONNRESET"))),
+            dict(dns, status=429), dict(dns, details=dict(message="Payment required")),
+        ):
+            with self.subTest(extra=extra):
+                self.history(self.user_event, *events, dns, extra, *events, dns)
+                self.cli("recover-timeout", rc=2)
+                self.assertEqual(len(self.calls), 1)
+                self.assertEqual(self.record(1, "claude")["attempts"], 1)
+
     def test_recover_first_round_and_continue_same_thread(self):
         self.timeout_claude(others=True)
         rdir = self.run_dir / "round1"
