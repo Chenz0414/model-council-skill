@@ -1,0 +1,4 @@
+interface:
+  display_name: "多模型讨论"
+  short_description: "三方独立判断后核对关键分歧，点名时只邀请指定参与者，可查看原始记录"
+  default_prompt: "用 $council 组织三方讨论，先独立判断，有实质分歧再交换证据，最后给我建议。"
