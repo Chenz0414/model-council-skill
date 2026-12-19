@@ -34,7 +34,7 @@ python3 ~/.codex/skills/council/scripts/council.py check --only claude
 请用 $skill-installer 安装 https://github.com/Chenz0414/model-council-skill/tree/main/skills/council 里的 council 技能。装好后只检查本机可用的 CLI，告诉我哪些可以参加。不要登录、改账号或发起真实讨论。
 ```
 
-**三端都可以[下载 ZIP](https://github.com/Chenz0414/model-council-skill/archive/refs/heads/main.zip) 手动安装。** 解压后，把整个 [`skills/council`](skills/council) 目录复制到主持端对应的位置。下表是复制后的最终路径，目录里应直接包含 `SKILL.md`、`agents/` 和 `scripts/`。已有同名技能时先核对来源，避免覆盖自己的版本。
+**三端都可以[下载 ZIP](https://github.com/Chenz0414/model-council-skill/archive/refs/heads/main.zip) 手动安装。** 解压后，把整个 [`skills/council`](skills/council) 目录复制到主持端对应的位置。下表是复制后的最终路径，目录里应直接包含 `SKILL.md`、`agents/`、`references/` 和 `scripts/`。已有同名技能时先核对来源，避免覆盖自己的版本。
 
 | 主持端 | 本机安装位置 | 新会话里可以这样说 |
 |---|---|---|
@@ -71,6 +71,12 @@ Antigravity 只给当前项目安装时，放在项目根目录下的 `.agents/s
 | 发散思路 | “三方头脑风暴，给出不同路线、各自的前提和最大代价。” |
 
 主持人保留你的原话、必要前文和例外，分清已定规则与猜测，先分别收取答案。能查证的事实先查，再把真正影响选择的争点和原句交给各方。只要首评就停，有必要才继续。三份答复引用同一份材料时，只算一个事实来源。
+
+### 比较多个方案
+
+各主持端都按[多方案公平比较](skills/council/references/fair-comparison.md)先定标准，再在相同条件下逐项核对。主持人参赛时会说明自己的角色，交换作者和顺序复核。两案都能完成任务，仍可能缺少证据判断谁更快。只比较已有方案不会额外调用模型。
+
+> 用 council 只比较已有两案。读者要在首屏找到下一班船的时间。甲用一行文字，乙用整张时刻表，两张截图都能直接看到正确时间，没做计时。哪项能判持平？能判断谁更快吗？
 
 ## 跑一遍例子
 
@@ -137,5 +143,7 @@ python3 -B -m unittest discover -s tests -v
 ```
 
 离线测试使用模拟命令行返回和临时会话记录，不调用真实模型。覆盖指定参与者、共同输入、会话续接、拒绝错误身份、额度不足、部分缺席和匿名汇总等情况。超时恢复仅做过离线验证，实际能否恢复取决于本机 Claude Code 保存的会话格式和内容。
+
+另有[公平比较行为验收题](tests/fair-comparison.md)，供人工核对两种主持端的判断依据。
 
 本仓库暂未附开源许可证。
