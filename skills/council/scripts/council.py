@@ -166,6 +166,10 @@ def run_proc(cmd, cwd, stdin_text, timeout, *, claude=False):
         except subprocess.TimeoutExpired:
             timed_out = True
             kill_group(proc)
+        except KeyboardInterrupt:
+            # 恢复在主线程运行，不能等 finally 移出活动列表后才清理。
+            kill_group(proc)
+            raise
     finally:
         with _active_lock:
             _active_procs.discard(proc)
@@ -338,10 +342,10 @@ def call_seat(seat, bin_path, prompt, workdir, out_base, timeout, model, thread_
     return call_agy(bin_path, prompt, workdir, out_base, timeout, model, thread_id)
 
 
-def claude_account(bin_path, cwd):
+def claude_account(bin_path, cwd, *, recovering=False):
     """只验证 Claude Code 的订阅身份。只记录同题续接用的指纹，不保存认证输出。"""
     r = run_proc([bin_path, "auth", "status", "--json"], cwd, None, 20, claude=True)
-    if r["timed_out"] or r["rc"] != 0:
+    if r["timed_out"] or r["rc"] != 0 or (recovering and r["stderr"].strip()):
         return None
     try:
         auth = json.loads(r["stdout"])
@@ -353,13 +357,15 @@ def claude_account(bin_path, cwd):
         return None
     if auth["subscriptionType"] in ("team", "enterprise") and not auth.get("orgId"):
         return None
+    if recovering and (auth.get("error") or auth.get("is_error")):
+        return None
     identity = [auth.get(k) for k in ("email", "orgId", "subscriptionType")]
     return hashlib.sha256(json.dumps(identity).encode()).hexdigest()
 
 
-def call_claude(bin_path, workdir, prompt, timeout, previous, title):
+def call_claude(bin_path, workdir, prompt, timeout, previous, title, before_send=None):
     start = time.monotonic()
-    identity = claude_account(bin_path, workdir)
+    identity = claude_account(bin_path, workdir, recovering=before_send is not None)
     result = {"answer": "", "thread_id": None, "rc": None, "elapsed": round(time.monotonic()-start, 1),
               "account": identity, "sent": False}
     if not identity:
@@ -370,9 +376,25 @@ def call_claude(bin_path, workdir, prompt, timeout, previous, title):
     if not tid:
         return dict(result, status="session_missing", error="没有有效 Claude 会话编号，未发送材料")
     cmd = [bin_path, "--safe-mode", "--tools", "", "--strict-mcp-config",
-           "--permission-mode", "plan", "--output-format", "json", "--name", title,
-           "--resume" if previous else "--session-id", tid, "-p"]
+           "--permission-mode", "plan", "--output-format", "json"]
+    if title:
+        cmd += ["--name", title]
+    cmd += ["--resume" if previous else "--session-id", tid, "-p"]
+    if before_send:
+        before_send()
     r = run_proc(cmd, workdir, prompt, timeout, claude=True)
+    result.update(rc=r["rc"], elapsed=round(time.monotonic()-start, 1), sent=True)
+    if r["timed_out"]:
+        # 超时与输出、账号/费用错误可能同时出现。只保留核验信息，不保存原始诊断。
+        reason = None
+        if type(r["rc"]) is not int:
+            reason = "原进程退出状态不明"
+        elif r["stdout"].strip():
+            reason = "已有输出，需核对原答复"
+        elif r["stderr"].strip() and not re.fullmatch(r"timeout|timed out|超时", r["stderr"].strip(), re.I):
+            reason = "另有 CLI 诊断，无法确认纯技术超时"
+        return dict(result, status="timeout", session_id=tid, recoverable=reason is None,
+                    error="Claude 超时，" + (reason or "进程已退出，仍需核对原会话"))
     try:
         data = json.loads(r["stdout"])
     except ValueError:
@@ -382,13 +404,71 @@ def call_claude(bin_path, workdir, prompt, timeout, previous, title):
     answer = data.get("result")
     if not isinstance(answer, str):
         answer = ""
-    result.update(rc=r["rc"], elapsed=round(time.monotonic()-start, 1), sent=True)
-    if r["timed_out"] or r["rc"] != 0 or data.get("is_error") is not False or data.get("subtype") != "success":
+    if r["rc"] != 0 or data.get("is_error") is not False or data.get("subtype") != "success":
         status = classify(dict(r, rc=r["rc"] or 1), "", r["stderr"] + "\n" + answer, structured=False)
         return dict(result, status=status, error="Claude 调用未成功，请核对 CLI 版本、订阅或额度")
     if not answer.strip() or data.get("session_id") != tid:
         return dict(result, status="unverified_session", error="Claude 回复为空或会话编号不符")
     return dict(result, status="ok", thread_id=tid, answer=answer, error=None)
+
+
+def claude_config_dir(workdir):
+    base = os.environ.get("CLAUDE_CONFIG_DIR") or "~/.claude"
+    return os.path.realpath(os.path.join(workdir, os.path.expanduser(base)))
+
+
+def timeout_fingerprint(state, number, sid, account, prompt, packet):
+    # 绑定实际发出的输入。恢复时只核对本轮保存的副本，不重新取材。
+    cwd = state.data["workdir"]
+    fields = [state.run_dir, number, os.path.realpath(cwd), claude_config_dir(cwd),
+              sid, account, state.data.get("scope"), state.data.get("title"), prompt, packet]
+    return hashlib.sha256(json.dumps(fields, sort_keys=True).encode()).hexdigest()
+
+
+def check_claude_request(workdir, sid, prompt):
+    """只打开唯一匹配的项目主会话，不扫描其他会话内容或传出记录。"""
+    projects = os.path.join(claude_config_dir(workdir), "projects")
+    matches = []
+    with os.scandir(projects) as dirs:
+        for folder in dirs:
+            if folder.is_dir(follow_symlinks=False):
+                path = os.path.join(folder.path, sid + ".jsonl")
+                if os.path.lexists(path):
+                    matches.append(path)
+    if len(matches) != 1 or os.path.islink(matches[0]) or not os.path.isfile(matches[0]):
+        raise UsageError("无法唯一确认 Claude 原会话，未发送")
+
+    latest = None
+    pending_activity = False
+    with open(matches[0], encoding="utf-8") as f:
+        for line in f:
+            if not line.strip():
+                continue
+            event = json.loads(line)
+            if not isinstance(event, dict) or event.get("sessionId", sid) != sid:
+                raise UsageError("Claude 会话记录不匹配，未发送")
+            kind = event.get("type")
+            if kind == "user":
+                latest = event
+                pending_activity = False
+            elif kind not in ("file-history-snapshot", "custom-title", "last-prompt"):
+                pending_activity = True
+            if event.get("error") or event.get("isApiErrorMessage") or event.get("is_error"):
+                pending_activity = True
+    if latest is None or pending_activity:
+        raise UsageError("缺少待答的用户请求，或请求后已有助手记录或其他活动，未发送")
+    message = latest.get("message")
+    if (latest.get("sessionId") != sid or latest.get("isSidechain") or latest.get("isMeta")
+            or os.path.realpath(latest.get("cwd", workdir)) != os.path.realpath(workdir)
+            or not isinstance(message, dict) or message.get("role", "user") != "user"):
+        raise UsageError("无法确认 Claude 原请求，未发送")
+    content = message.get("content")
+    if isinstance(content, list) and len(content) == 1:
+        block = content[0]
+        if isinstance(block, dict) and block.get("type") == "text":
+            content = block.get("text")
+    if content not in (prompt, prompt.rstrip("\r\n")):
+        raise UsageError("Claude 最新用户消息与本轮材料不符，未发送")
 
 
 # ---------------------------------------------------------------- 轮次执行
@@ -422,7 +502,7 @@ def seat_has_history(state_data, seat, upto_round):
     return False
 
 
-def run_seat(state, seat, round_no, rdir, prompt, workdir, timeout, model, mode):
+def run_seat(state, seat, round_no, rdir, prompt, workdir, timeout, model, mode, packet=None):
     bin_path = find_bin(seat)
     ans_path = os.path.join(rdir, answer_name(seat))
     rec = {"status": None, "started_at": now_iso(), "answer_file": ans_path}
@@ -448,6 +528,12 @@ def run_seat(state, seat, round_no, rdir, prompt, workdir, timeout, model, mode)
         if not res["sent"]:
             rec.update(attempts=0, attempt_log=[])
         rec["account"] = res["account"]
+        if res["status"] == "timeout":
+            rec["session_id"] = res["session_id"]
+            rec["attempt_log"][0]["rc"] = res["rc"]
+            if res["recoverable"]:
+                rec["timeout_fingerprint"] = timeout_fingerprint(
+                    state, round_no, res["session_id"], res["account"], prompt, packet)
     elif mode == "ask" or old_tid:
         res = invoke(mode, call_seat, seat, bin_path, prompt, workdir, out_base, timeout, model, old_tid)
     else:
@@ -472,9 +558,15 @@ def run_seat(state, seat, round_no, rdir, prompt, workdir, timeout, model, mode)
                     res = invoke("fallback", call_seat, seat, bin_path, full, workdir,
                                  out_base + ".fallback", remaining, model)
                     res["elapsed"] = round(sum(a["elapsed_sec"] for a in rec["attempt_log"]), 1)
+    finish_seat(state, round_no, seat, rec, res)
+
+
+def finish_seat(state, round_no, seat, rec, res, *, recovery=False):
+    ans_path = rec["answer_file"]
     if res["status"] == "ok":
-        write_text(ans_path, res["answer"])
-    elif os.path.exists(ans_path):
+        with open(ans_path, "x" if recovery else "w", encoding="utf-8") as f:
+            f.write(res["answer"])
+    elif not recovery and not (seat == "claude" and res["status"] == "timeout") and os.path.exists(ans_path):
         os.unlink(ans_path)  # 不留下旧的/不完整的答案
     rec.update(status=res["status"], elapsed_sec=res["elapsed"], usage=res.get("usage"),
                error=res.get("error"), thread_id=res.get("thread_id"),
@@ -494,6 +586,70 @@ def _store(state, round_no, seat, rec, new_tid):
             if rec.get("account"):
                 s["account"] = rec["account"]
     state.update(fn)
+
+
+def recover_timeout(args, run_dir):
+    """在与 ask/reply 共用的锁内，只补末轮的 Claude CLI 席。"""
+    state = State(run_dir)
+    number = state.max_round()
+    info = state.data["rounds"].get(str(number), {})
+    rec = info.get("seats", {}).get("claude", {})
+    log = rec.get("attempt_log", [])
+    mode = "ask" if number == 1 else "reply"
+    if (not number or info.get("kind") != mode or info.get("manual") == "claude"
+            or rec.get("status") != "timeout" or rec.get("attempts") != 1
+            or len(log) != 1 or log[0].get("kind") != mode or log[0].get("status") != "timeout"):
+        raise UsageError("末轮没有可首次恢复的 Claude CLI 超时，未发送")
+    sid, account = rec.get("session_id"), rec.get("account")
+    if (not rec.get("timeout_fingerprint") or not rec.get("finished_at") or type(log[0].get("rc")) is not int
+            or not isinstance(log[0].get("elapsed_sec"), (int, float))
+            or not isinstance(sid, str) or not re.fullmatch(UUID_RE, sid) or not account):
+        raise UsageError("缺少可核实的纯技术超时记录，未发送")
+    previous = state.data["seats"].get("claude", {})
+    if number > 1 and (previous.get("thread_id") != sid or previous.get("account") != account):
+        raise UsageError("续轮记录与原 Claude 会话或账号不符，未发送")
+
+    workdir = state.data.get("workdir")
+    rdir = os.path.join(run_dir, "round%d" % number)
+    question = os.path.join(rdir, "prompt.md")
+    answer = os.path.join(rdir, answer_name("claude"))
+    if (not workdir or not os.path.isdir(workdir) or info.get("prompt_file") != question
+            or rec.get("answer_file") != answer or os.path.islink(rdir)):
+        raise UsageError("原工作目录或轮次不符，未发送")
+    binary = find_bin("claude")
+    if not binary:
+        raise UsageError("找不到 Claude CLI，未发送")
+
+    def reserve():
+        # 登录态校验可能耗时，临发送再核对落盘材料、会话及迟到的答复。
+        packet_path = os.path.join(rdir, "packet.json")
+        if os.path.islink(question) or os.path.islink(packet_path):
+            raise UsageError("本轮材料路径已变化，未发送")
+        prompt = read_text(question)
+        packet = json.loads(read_text(packet_path)) if os.path.exists(packet_path) else None
+        if timeout_fingerprint(state, number, sid, account, prompt, packet) != rec["timeout_fingerprint"]:
+            raise UsageError("原轮材料、范围或 Claude 配置目录已变化，未发送")
+        try:
+            check_claude_request(workdir, sid, prompt)
+        except (OSError, ValueError, TypeError):
+            raise UsageError("无法读取或核实 Claude 原会话，未发送") from None
+        if os.path.lexists(answer) or rec.get("answer_chars") != 0:
+            raise UsageError("本轮已有 Claude 答案记录，未发送")
+        log.append({"kind": "recover-timeout", "status": "in_flight"})
+        rec.update(status="in_flight", attempts=2, error=None, finished_at=None)
+        del rec["timeout_fingerprint"]
+        state.save()  # 先占用唯一机会。即使随后中断也不能再次发送。
+
+    instruction = "请按本会话上一条用户请求和已有材料继续完成原任务，直接给出完整答复。不要使用工具或再次派发。"
+    res = call_claude(binary, workdir, instruction, args.timeout,
+                      {"account": account, "thread_id": sid}, None, before_send=reserve)
+    if not res["sent"]:
+        raise UsageError(res["error"])
+    log[-1].update(status=res["status"], rc=res["rc"], elapsed_sec=res["elapsed"])
+    res["elapsed"] = round(sum(a["elapsed_sec"] for a in log), 1)
+    rec.update(resumed=res["status"] == "ok", resume_error=res.get("error"))
+    finish_seat(state, number, "claude", rec, res, recovery=True)
+    return round_summary(state, number, ["claude"])
 
 
 def parse_only(val):
@@ -543,6 +699,8 @@ def run_round(args, mode):
     try:
         with os.fdopen(fd, "w") as f:
             f.write(str(os.getpid()))
+        if mode == "recover-timeout":
+            return recover_timeout(args, run_dir)
         return _run_round(args, mode, run_dir)
     finally:
         os.unlink(lock)
@@ -589,6 +747,10 @@ def _run_round(args, mode, run_dir):
             raise UsageError("round1 已存在且任务书不同；如要补跑某席请用相同任务书，否则换新运行目录")
         if first and any(first["seats"].get(s, {}).get("status") in ("ok", "in_flight") for s in seats):
             raise UsageError("不能重复发送已成功或送达不明的席位")
+        claude = first.get("seats", {}).get("claude", {})
+        if "claude" in seats and (claude.get("status") == "timeout" or
+                                   any(a["kind"] == "recover-timeout" for a in claude.get("attempt_log", []))):
+            raise UsageError("Claude 超时后不能重发任务书。仅可按条件执行一次 recover-timeout")
         if args.workdir or packet or state.data.get("workdir"):
             workdir = os.path.abspath(os.path.expanduser(args.workdir or state.data.get("workdir") or packet["project_root"]))
             if not os.path.isdir(workdir):
@@ -646,7 +808,7 @@ def _run_round(args, mode, run_dir):
     for s in to_run:
         model = state.data.get("seats", {}).get(s, {}).get("model")
         t = threading.Thread(target=_safe_run_seat,
-                             args=(state, s, round_no, rdir, prompt, workdir, args.timeout, model, mode),
+                             args=(state, s, round_no, rdir, prompt, workdir, args.timeout, model, mode, packet),
                              daemon=True)
         t.start()
         threads.append(t)
@@ -657,8 +819,12 @@ def _run_round(args, mode, run_dir):
         kill_all_active()
         raise
 
+    return round_summary(state, round_no, seats)
+
+
+def round_summary(state, round_no, seats):
     rinfo = state.data["rounds"][str(round_no)]
-    summary = {"round": round_no, "run": run_dir, "workdir": workdir, "seats": {}}
+    summary = {"round": round_no, "run": state.run_dir, "workdir": state.data["workdir"], "seats": {}}
     succeeded = []
     for s in seats:
         info = rinfo.get("seats", {}).get(s, {})
@@ -668,7 +834,7 @@ def _run_round(args, mode, run_dir):
         item = {"status": st, "elapsed_sec": info.get("elapsed_sec"),
                 "answer_file": info.get("answer_file") if st == "ok" else None,
                 "answer_chars": info.get("answer_chars"), "error": info.get("error")}
-        if mode == "reply" and st != "skipped":
+        if (rinfo["kind"] == "reply" or info.get("resumed")) and st != "skipped":
             item["resumed"] = info.get("resumed")
             item["resume_error"] = info.get("resume_error")
         if info.get("usage"):
@@ -676,7 +842,7 @@ def _run_round(args, mode, run_dir):
         item["attempts"] = info.get("attempts", 0)
         summary["seats"][s] = item
     summary.update(succeeded=succeeded, missing=[s for s in seats if s not in succeeded],
-                   manual=manual, all_requested_cli_ok=len(succeeded) == len(seats))
+                   manual=rinfo.get("manual"), all_requested_cli_ok=len(succeeded) == len(seats))
     print(json.dumps(summary, ensure_ascii=False, indent=2))
     return 0 if len(succeeded) == len(seats) else (3 if succeeded else 1)
 
@@ -832,6 +998,9 @@ def main(argv=None):
         extra.add_argument("--manual", choices=SEATS, help="主持人另收的一席，写入 roundN/<席位>_seat.md")
         extra.add_argument("--no-manual", action="store_true", help="不含另行收取的席位")
         action.add_argument("--timeout", type=int, default=900)
+    recovery = sub.add_parser("recover-timeout", help="核实末轮 Claude CLI 超时，仅在原会话继续一次")
+    recovery.add_argument("--run", required=True)
+    recovery.add_argument("--timeout", type=int, default=900)
     b = sub.add_parser("bundle", help="把某轮答案匿名打乱写成汇总")
     b.add_argument("--run", required=True)
     b.add_argument("--round", type=int)
@@ -839,10 +1008,8 @@ def main(argv=None):
     try:
         if args.cmd == "check":
             return cmd_check(args)
-        if args.cmd == "ask":
-            return run_round(args, "ask")
-        if args.cmd == "reply":
-            return run_round(args, "reply")
+        if args.cmd in ("ask", "reply", "recover-timeout"):
+            return run_round(args, args.cmd)
         if args.cmd == "bundle":
             return cmd_bundle(args)
     except (UsageError, OSError, ValueError) as e:

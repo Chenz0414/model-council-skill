@@ -18,6 +18,10 @@ class CouncilTests(unittest.TestCase):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.root = Path(tmp.name).resolve()
+        self.config = self.root / "test-config"
+        env = patch.dict(os.environ, HOME=str(self.root), CLAUDE_CONFIG_DIR=str(self.config))
+        env.start()
+        self.addCleanup(env.stop)
         self.run_dir = self.root / "hub"
         self.work = self.root / "materials"
         self.work.mkdir()
@@ -30,6 +34,7 @@ class CouncilTests(unittest.TestCase):
         self.calls = []
         self.cid = "11111111-2222-4444-8888-999999999999"
         self.agy_responses = []
+        self.claude_responses = []
         self.claude_failure = False
         self.claude_user = "demo@example.invalid"
         self.auth_method = "claude.ai"
@@ -68,6 +73,9 @@ class CouncilTests(unittest.TestCase):
             assert claude and cmd[cmd.index("--tools")+1] == "" and "--strict-mcp-config" in cmd
             flag = "--resume" if "--resume" in cmd else "--session-id"
             sid = actual if self.wrong_id else cmd[cmd.index(flag)+1]
+            if self.claude_responses:
+                result.update(self.claude_responses.pop(0))
+                return result
             result["stdout"] = json.dumps(dict(is_error=self.claude_failure, subtype="success",
                                               session_id=sid, result="丙方答复"))
         else:
@@ -76,7 +84,7 @@ class CouncilTests(unittest.TestCase):
 
     def cli(self, action, *args, rc=0, packet=False):
         argv = [action, "--run", str(self.run_dir)] + list(args)
-        if action != "bundle":
+        if action in ("ask", "reply"):
             if packet:
                 self.script.write_text(json.dumps(self.packet, ensure_ascii=False))
                 argv += ["--packet", str(self.script)]
@@ -85,13 +93,247 @@ class CouncilTests(unittest.TestCase):
         stdout, stderr = io.StringIO(), io.StringIO()
         with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
             code = c.main(argv)
+        self.output = stdout.getvalue() + stderr.getvalue()
         self.assertEqual(code, rc, stdout.getvalue() + stderr.getvalue())
-        if action != "bundle" and rc != 2:
+        if action != "bundle" and rc in (0, 1, 3):
             return json.loads(stdout.getvalue())
         return stdout.getvalue()
 
     def record(self, n, seat):
         return json.loads((self.run_dir / "state.json").read_text())["rounds"][str(n)]["seats"][seat]
+
+    def timeout_claude(self, *, number=1, packet=False, others=False, **response):
+        failure = dict(timed_out=True, rc=-15)
+        failure.update(response)
+        self.claude_responses.append(failure)
+        extra = ["--only", "agy,claude", "--manual", "codex"] if others else ["--only", "claude"]
+        self.cli("ask" if number == 1 else "reply", *extra, packet=packet, rc=3 if others else 1)
+        cmd, cwd, prompt = next(call for call in reversed(self.calls) if call[0][0] == "claude")
+        self.sid = cmd[cmd.index("--session-id" if number == 1 else "--resume") + 1]
+        self.assertEqual(self.record(number, "claude")["session_id"], self.sid)
+        self.transcript = self.config / "projects" / "test-project" / (self.sid + ".jsonl")
+        self.transcript.parent.mkdir(parents=True, exist_ok=True)
+        self.user_event = dict(type="user", sessionId=self.sid, cwd=cwd,
+                               message=dict(role="user", content=prompt))
+        self.history(self.user_event)
+
+    def history(self, *events):
+        self.transcript.write_text("".join(json.dumps(e) + "\n" for e in events))
+
+    def test_recover_first_round_and_continue_same_thread(self):
+        self.timeout_claude(others=True)
+        rdir = self.run_dir / "round1"
+        (rdir / "codex_seat.md").write_text("主持人初判")
+        self.cli("bundle", rc=3)
+        mapping = (self.run_dir / "mapping.json").read_text()
+        agy = self.record(1, "agy")
+        result = self.cli("recover-timeout", "--timeout", "42")
+        self.assertEqual(result["round"], 1)
+        self.assertEqual(result["succeeded"], ["claude"])
+        self.assertEqual(len(self.calls), 3)
+        cmd, cwd, message = self.calls[-1]
+        self.assertEqual(cwd, self.user_event["cwd"])
+        self.assertEqual(cmd[cmd.index("--resume")+1], self.sid)
+        self.assertNotIn("--session-id", cmd)
+        self.assertIn("--safe-mode", cmd)
+        self.assertEqual(cmd[cmd.index("--permission-mode")+1], "plan")
+        self.assertIn("继续", message)
+        self.assertNotIn("普通券", str(cmd) + message)
+        self.assertLess(len(message), 100)
+        self.assertEqual(c.run_proc.call_args.args[3], 42)
+        self.assertEqual(agy, self.record(1, "agy"))
+        rec = self.record(1, "claude")
+        self.assertEqual(rec["attempts"], 2)
+        self.assertEqual([a["status"] for a in rec["attempt_log"]], ["timeout", "ok"])
+        self.assertTrue(rec["resumed"])
+        self.assertEqual(rec["thread_id"], self.sid)
+        self.assertIsNone(rec["error"])
+        self.assertEqual((rdir / "claude_reply.md").read_text(), "丙方答复")
+        state = json.loads((self.run_dir / "state.json").read_text())
+        self.assertEqual(list(state["rounds"]), ["1"])
+        self.assertEqual(state["seats"]["claude"]["thread_id"], self.sid)
+        self.assertEqual(state["seats"]["claude"]["account"], rec["account"])
+        self.assertEqual(state["seats"]["claude"]["updated_round"], 1)
+        self.assertNotIn(self.claude_user, str(state))
+        self.cli("recover-timeout", rc=2)
+        self.cli("bundle")
+        self.assertEqual((self.run_dir / "mapping.json").read_text(), mapping)
+        self.assertIn("丙方答复", (rdir / c.BUNDLE_NAME).read_text())
+        self.assertEqual(len(self.calls), 3)
+        self.pf.write_text("只讨论第二个例子")
+        self.cli("reply", "--only", "claude")
+        self.assertTrue(self.record(2, "claude")["resumed"])
+        self.assertEqual(self.record(2, "claude")["thread_id"], self.sid)
+        self.assertEqual(self.calls[-1][2], self.pf.read_text())
+
+    def test_recover_reply_with_packet_default_config_and_prior_answer(self):
+        os.environ.pop("CLAUDE_CONFIG_DIR")
+        self.config = self.root / ".claude"
+        self.cli("ask", "--only", "claude", packet=True)
+        original = self.record(1, "claude")
+        self.packet.update(message="第二轮只补例外", material_revision="2")
+        self.timeout_claude(number=2, packet=True)
+        text = self.user_event["message"]["content"]
+        self.user_event["message"]["content"] = [dict(type="text", text=text)]
+        self.history(dict(type="user", message=dict(content=self.calls[0][2])),
+                     dict(type="progress"),
+                     dict(type="assistant", message=dict(content="第一轮答复")), self.user_event)
+        self.cli("recover-timeout")
+        self.assertEqual(len(self.calls), 3)
+        self.assertNotIn("第二轮只补例外", str(self.calls[-1]))
+        self.assertEqual(self.record(1, "claude"), original)
+        rec = self.record(2, "claude")
+        self.assertEqual(rec["thread_id"], original["thread_id"])
+        self.assertIsNone(rec["resume_error"])
+        self.assertTrue(rec["resumed"])
+        self.cli("bundle")
+        self.assertIn("丙方答复", (self.run_dir / "round2" / c.BUNDLE_NAME).read_text())
+        self.packet.update(message="第三轮", material_revision="3")
+        self.cli("reply", packet=True)
+        self.assertEqual(self.record(3, "claude")["thread_id"], self.sid)
+
+    def test_timeout_with_output_or_uncertain_exit_never_resends(self):
+        for i, response in enumerate((
+            dict(rc=None), dict(stdout="partial"), dict(stdout='{"result":"已有答复"}'),
+            dict(stderr="Payment required"), dict(stderr="Authentication required"),
+            dict(stderr="Quota exceeded"), dict(stderr="Wrong account"), dict(stderr="Unknown error")
+        )):
+            with self.subTest(response=response):
+                self.run_dir = self.root / str(i)
+                self.timeout_claude(**response)
+                self.cli("recover-timeout", rc=2)
+                self.cli("ask", "--only", "claude", rc=2)
+                self.assertEqual(len(self.calls), i+1)
+
+    def test_answer_arriving_during_timeout_or_auth_is_preserved(self):
+        rdir = self.run_dir / "round1"
+        rdir.mkdir(parents=True)
+        answer = rdir / "claude_reply.md"
+        answer.write_text("已收件")
+        self.timeout_claude()
+        self.assertEqual(answer.read_text(), "已收件")
+        self.cli("recover-timeout", rc=2)
+        answer.unlink()
+
+        def late_reply(cmd, *args, **kwargs):
+            if "auth" in cmd:
+                self.history(self.user_event, dict(type="assistant", message=dict(content="迟到")))
+            return self.fake(cmd, *args, **kwargs)
+
+        with patch.object(c, "run_proc", side_effect=late_reply):
+            self.cli("recover-timeout", rc=2)
+        self.assertEqual(len(self.calls), 1)
+        self.assertEqual(self.record(1, "claude")["attempts"], 1)
+
+    def test_recovery_requires_original_timeout_evidence_and_durable_reservation(self):
+        self.timeout_claude()
+        path = self.run_dir / "state.json"
+        original = path.read_text()
+        for key, value in (("session_id", self.cid), ("session_id", None),
+                           ("timeout_fingerprint", None), ("status", "in_flight"),
+                           ("finished_at", None), ("attempts", 2)):
+            state = json.loads(original)
+            state["rounds"]["1"]["seats"]["claude"][key] = value
+            path.write_text(json.dumps(state))
+            self.cli("recover-timeout", rc=2)
+        path.write_text(original)
+        with patch.object(c, "atomic_write_json", side_effect=OSError("disk full")):
+            self.cli("recover-timeout", rc=2)
+        self.assertEqual(len(self.calls), 1)
+        self.assertEqual(path.read_text(), original)
+        self.cli("recover-timeout")
+        self.assertEqual(len(self.calls), 2)
+
+    def test_no_recovery_for_unverified_history_or_existing_answer(self):
+        self.timeout_claude()
+        user = self.user_event
+        for extra in (dict(type="assistant", message=dict(content="PRIVATE_TEST_REPLY")),
+                      dict(type="assistant", message=dict(content=[])),
+                      dict(type="system", subtype="api_error", error="billing"),
+                      dict(type="user", sessionId=self.sid, message=dict(content="PRIVATE_TEST_CHANGE")),
+                      dict(user, sessionId=self.cid), dict(user, cwd=str(self.root)),
+                      dict(user, message=dict(content=[dict(type="image")]))):
+            with self.subTest(extra=extra):
+                self.history(user, extra)
+                self.cli("recover-timeout", rc=2)
+                self.assertNotIn("PRIVATE_TEST", self.output + (self.run_dir / "state.json").read_text())
+        for raw in ("", "PRIVATE_TEST_INVALID", "null", "{"):
+            self.transcript.write_text(raw)
+            self.cli("recover-timeout", rc=2)
+            self.assertNotIn("PRIVATE_TEST", self.output)
+        self.transcript.unlink()
+        self.cli("recover-timeout", rc=2)
+        self.history(user)
+        copy = self.transcript.parent.parent / "duplicate" / self.transcript.name
+        copy.parent.mkdir()
+        copy.write_text(self.transcript.read_text())
+        self.cli("recover-timeout", rc=2)
+        copy.unlink()
+        answer = self.run_dir / "round1/claude_reply.md"
+        answer.write_text("迟到的回答")
+        self.cli("recover-timeout", rc=2)
+        self.assertEqual(answer.read_text(), "迟到的回答")
+        self.assertEqual(len(self.calls), 1)
+        self.assertEqual(self.record(1, "claude")["attempts"], 1)
+
+    def test_recovery_requires_same_inputs_identity_lock_and_last_round(self):
+        self.timeout_claude(packet=True, others=True)
+        lock = self.run_dir / ".sending"
+        lock.write_text("123")
+        self.cli("recover-timeout", rc=2)
+        self.assertEqual(lock.read_text(), "123")
+        lock.unlink()
+        self.cli("recover-timeout", "--timeout", "0", rc=2)
+        for name in ("prompt.md", "packet.json"):
+            path = self.run_dir / "round1" / name
+            original = path.read_text()
+            path.write_text("{}")
+            self.cli("recover-timeout", rc=2)
+            path.write_text(original)
+        with patch.dict(os.environ, CLAUDE_CONFIG_DIR=str(self.root)):
+            self.cli("recover-timeout", rc=2)
+        self.auth_method = "api_key"
+        self.cli("recover-timeout", rc=2)
+        self.auth_method = "claude.ai"
+        self.claude_user = "other@example.invalid"
+        self.cli("recover-timeout", rc=2)
+        self.claude_user = "demo@example.invalid"
+        self.assertEqual(len(self.calls), 2)
+        self.assertEqual(self.record(1, "claude")["attempts"], 1)
+        self.cli("reply", "--only", "agy", packet=True)
+        self.cli("recover-timeout", rc=2)
+        self.assertEqual(len(self.calls), 3)
+
+    def test_recovery_failure_and_interruption_are_final(self):
+        for case in ("timeout", "wrong_id", "interrupted"):
+            with self.subTest(case=case):
+                self.run_dir = self.root / case
+                self.wrong_id = False
+                self.timeout_claude()
+                if case == "interrupted":
+                    def interrupt(cmd, *args, **kwargs):
+                        if "--resume" in cmd:
+                            self.assertTrue((self.run_dir / ".sending").exists())
+                            rec = self.record(1, "claude")
+                            self.assertEqual(rec["attempts"], 2)
+                            self.assertEqual(rec["attempt_log"][-1]["status"], "in_flight")
+                            raise KeyboardInterrupt
+                        return self.fake(cmd, *args, **kwargs)
+                    with patch.object(c, "run_proc", side_effect=interrupt):
+                        self.cli("recover-timeout", rc=130)
+                else:
+                    if case == "timeout":
+                        self.claude_responses.append(dict(timed_out=True, rc=-9))
+                    else:
+                        self.wrong_id = True
+                    self.cli("recover-timeout", rc=1)
+                before = len(self.calls)
+                self.cli("recover-timeout", rc=2)
+                self.cli("ask", "--only", "claude", rc=2)
+                self.cli("bundle", rc=1)
+                self.assertEqual(len(self.calls), before)
+                self.assertEqual(self.record(1, "claude")["attempts"], 2)
+                self.assertFalse((self.run_dir / "round1/claude_reply.md").exists())
 
     def test_current_host_plus_two_same_text_and_resume(self):
         self.cli("ask", "--only", "agy,claude", "--manual", "codex", packet=True)
